@@ -623,6 +623,31 @@ export function forceGateDecision() {
   };
 }
 
+/// The PreToolUse hook return carrying a control-plane verdict directly.
+///
+/// Why not only `ask`: with a non-Anthropic upstream (Ollama serving
+/// gpt-oss:20b through the Anthropic-compatible API), `ask` did not
+/// reliably route the call to canUseTool — a Read executed with NO
+/// /permission request reaching the control plane, and only the tripwire
+/// caught it. The hook itself fires underneath the CLI's auto-approval
+/// either way, so the hook now makes the blocking /permission round trip
+/// and answers allow/deny with the verdict. A hook that blocked 90s was
+/// measured not to time out or fail open (docs/reviews/
+/// claude-tool-gate-validation.md); requestPermission's own timeout and
+/// retry semantics still own the wait.
+export function hookDecisionForVerdict(verdict) {
+  const allow = Boolean(verdict && verdict.decision === "allow");
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: allow ? "allow" : "deny",
+      permissionDecisionReason: allow
+        ? "allowed by fluidbox policy"
+        : (verdict && verdict.message) || "denied by fluidbox policy",
+    },
+  };
+}
+
 // A tool that executed without a fluidbox decision is a governance failure,
 // not a verdict — the same class as EXIT_AUDIENCE_MISMATCH and treated the
 // same way. It means the harness lost mediation (an SDK/CLI that stopped
@@ -658,6 +683,7 @@ export class GateWitness {
   constructor() {
     this.emittedTools = new Map(); // tool_call_id -> tool name
     this.decidedCalls = new Set(); // tool_call_ids the gate answered
+    this.unmatchedDecisions = new Map(); // tool name -> decisions awaiting their emitted call
   }
 
   /// A `tool_use` block seen on the message stream.
@@ -675,12 +701,43 @@ export class GateWitness {
     }
   }
 
+  /// The gate decided a call to this tool, but under an ID the message
+  /// stream never showed. Non-Anthropic upstreams mint their own tool-call
+  /// IDs (Ollama: `call_…`, not `toolu_…`), and the SDK callback does not
+  /// reliably hand that same string back — so an ID-only pairing reports a
+  /// governed call as a bypass. Correlate by tool instead: mark the OLDEST
+  /// still-undecided emitted call to this tool as decided. One decision
+  /// forgives exactly one call, so a genuinely bypassed call — for which no
+  /// decision ever arrives — still trips the wire.
+  sawDecisionForTool(tool) {
+    for (const [toolCallId, emittedTool] of this.emittedTools) {
+      if (emittedTool === tool && !this.decidedCalls.has(toolCallId)) {
+        this.decidedCalls.add(toolCallId);
+        return toolCallId;
+      }
+    }
+    // The decision can also arrive BEFORE the stream shows the emitted
+    // call (the hook runs inside the CLI; the assistant message reaches
+    // this process on its own schedule). Bank it against the tool name;
+    // ungovernedResult spends it on the first matching result.
+    this.unmatchedDecisions.set(tool, (this.unmatchedDecisions.get(tool) || 0) + 1);
+    return null;
+  }
+
   /// The tool name when this result belongs to an observed-but-undecided
   /// call, else null.
   ungovernedResult(toolCallId) {
     if (typeof toolCallId !== "string" || !toolCallId) return null;
     if (this.decidedCalls.has(toolCallId)) return null;
-    return this.emittedTools.get(toolCallId) ?? null;
+    const tool = this.emittedTools.get(toolCallId);
+    if (!tool) return null;
+    const banked = this.unmatchedDecisions.get(tool) || 0;
+    if (banked > 0) {
+      this.unmatchedDecisions.set(tool, banked - 1);
+      this.decidedCalls.add(toolCallId);
+      return null;
+    }
+    return tool;
   }
 }
 

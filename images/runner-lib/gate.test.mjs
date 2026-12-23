@@ -24,8 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  forceGateDecision,
-  GATE_ASK_REASON,
+  hookDecisionForVerdict,
   GateWitness,
   EXIT_UNGOVERNED_TOOL,
   ungovernedToolDiagnostic,
@@ -36,22 +35,21 @@ const CLAUDE_RUNNER = path.join(LIB_DIR, "..", "sandbox-runner", "runner", "inde
 
 // ─── The hook itself ───────────────────────────────────────────────────────
 
-test("forceGateDecision answers 'ask', which is what defeats the CLI auto-approval", () => {
-  const out = forceGateDecision();
-  assert.equal(out.hookSpecificOutput.hookEventName, "PreToolUse");
-  // 'ask' specifically: 'allow' would short-circuit canUseTool (the gate would
-  // never run) and 'deny' would refuse every call outright. Only 'ask' routes
-  // the call to the permission callback for a control-plane decision.
-  assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
-  assert.equal(out.hookSpecificOutput.permissionDecisionReason, GATE_ASK_REASON);
-});
-
-test("forceGateDecision is synchronous and I/O-free, so a blocking approval cannot break it", () => {
-  // A hook that awaited the gate would put a multi-minute approval wait inside
-  // a callback with its own timeout semantics. This one returns a literal.
-  const out = forceGateDecision();
-  assert.equal(typeof out.then, "undefined", "hook result must not be a promise");
-  assert.deepEqual(forceGateDecision(), out, "must be pure — same input, same output");
+test("hookDecisionForVerdict carries the control-plane verdict", () => {
+  // The hook makes the /permission round trip itself: answering `ask` to
+  // route via canUseTool proved unreliable with a non-Anthropic upstream
+  // (a Read executed with no /permission request at all).
+  const allow = hookDecisionForVerdict({ decision: "allow" });
+  assert.equal(allow.hookSpecificOutput.hookEventName, "PreToolUse");
+  assert.equal(allow.hookSpecificOutput.permissionDecision, "allow");
+  const deny = hookDecisionForVerdict({ decision: "deny", message: "nope" });
+  assert.equal(deny.hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(deny.hookSpecificOutput.permissionDecisionReason, "nope");
+  // Anything that is not an explicit allow fails closed.
+  assert.equal(
+    hookDecisionForVerdict(null).hookSpecificOutput.permissionDecision,
+    "deny",
+  );
 });
 
 // ─── The tripwire ──────────────────────────────────────────────────────────
@@ -78,6 +76,39 @@ test("a brokered wave-through counts as a decision", () => {
   w.sawToolUse("toolu_3", "mcp__linear__create_issue");
   w.sawDecision("toolu_3");
   assert.equal(w.ungovernedResult("toolu_3"), null);
+});
+
+test("a decision under a translated ID still governs the emitted call", () => {
+  // Non-Anthropic upstreams mint their own tool-call IDs (Ollama: call_…);
+  // the SDK callback may record the decision under a different string.
+  // Correlating by tool keeps that from reading as a bypass.
+  const w = new GateWitness();
+  w.sawToolUse("call_44r9v40b", "Read");
+  w.sawDecision("tu_123_abc");
+  w.sawDecisionForTool("Read");
+  assert.equal(w.ungovernedResult("call_44r9v40b"), null);
+});
+
+test("one decision forgives exactly one call, oldest first", () => {
+  const w = new GateWitness();
+  w.sawToolUse("call_1", "Read");
+  w.sawToolUse("call_2", "Read");
+  w.sawDecisionForTool("Read");
+  assert.equal(w.ungovernedResult("call_1"), null);
+  // The second Read never got a decision — it must still trip the wire.
+  assert.equal(w.ungovernedResult("call_2"), "Read");
+});
+
+test("a decision banked before the emitted call is seen still governs it", () => {
+  // The hook runs inside the CLI; the assistant message can reach this
+  // process after the decision. Order must not matter.
+  const w = new GateWitness();
+  w.sawDecisionForTool("Read");
+  w.sawToolUse("call_9", "Read");
+  assert.equal(w.ungovernedResult("call_9"), null);
+  // And the banked decision is spent: a second undecided Read still trips.
+  w.sawToolUse("call_10", "Read");
+  assert.equal(w.ungovernedResult("call_10"), "Read");
 });
 
 test("a result for a call we never watched is ignored, not failed", () => {
@@ -128,17 +159,19 @@ test("the Claude runner passes a PreToolUse hook to query()", () => {
 // 12/12 on two mutations that fully restore the bypass, because nothing
 // asserted what the WIRED hook returns or that it is unscoped.
 
-test("the wired PreToolUse hook delegates to forceGateDecision, so it answers `ask`", () => {
+test("the wired PreToolUse hook asks the control plane and answers its verdict", () => {
   const src = fs.readFileSync(CLAUDE_RUNNER, "utf8");
-  // Mutation this catches: `const preToolUseGate = async () => ({})`. The
-  // `hooks:` wiring above stays intact, so the wiring test cannot see it — but
-  // a hook that returns {} lets the CLI execute the call with no decision
-  // (measured: hook fires, canUseTool does not, command runs).
+  // Mutation this catches: `const preToolUseGate = async () => ({})`, or a
+  // hook that answers allow/ask without a /permission round trip. The
+  // `hooks:` wiring above stays intact, so the wiring test cannot see it —
+  // but such a hook lets the CLI execute the call with no decision
+  // (measured: hook fires, canUseTool does not, command runs; and with a
+  // non-Anthropic upstream even `ask` did not route to canUseTool).
   assert.match(
     src,
-    /const\s+preToolUseGate\s*=\s*async\s*\([^)]*\)\s*=>\s*forceGateDecision\(\)\s*;/,
-    "preToolUseGate must delegate to forceGateDecision() — any other return " +
-      "value (including {} or a hardcoded allow) un-governs the call",
+    /const\s+preToolUseGate\s*=\s*async\s*\(hookInput\)\s*=>\s*\{[\s\S]*?requestPermission\(toolName, input, toolCallId\)[\s\S]*?hookDecisionForVerdict\(verdict\)/,
+    "preToolUseGate must call requestPermission and answer hookDecisionForVerdict(verdict) — " +
+      "any other return value (including {} or a hardcoded allow) un-governs the call",
   );
 });
 

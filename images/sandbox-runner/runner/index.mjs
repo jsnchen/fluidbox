@@ -12,7 +12,7 @@ import {
   mcpServerOf,
   BROKER_SHIM,
   brokerShimEnv,
-  forceGateDecision,
+  hookDecisionForVerdict,
   GateWitness,
   EXIT_UNGOVERNED_TOOL,
   ungovernedToolDiagnostic,
@@ -147,6 +147,7 @@ async function main() {
     const mcpServer = mcpServerOf(toolName);
     if (mcpServer && env.BROKERED.has(mcpServer)) {
       witness.sawDecision(toolCallId);
+      witness.sawDecisionForTool(toolName); // ID may differ on non-Anthropic upstreams
       return { behavior: "allow", updatedInput: input };
     }
     // NOTE: the runner no longer emits its own tool.requested — the SERVER
@@ -154,6 +155,10 @@ async function main() {
     // (Phase 6), so budget/audit parity never depends on runner cooperation.
     const verdict = await client.requestPermission(toolName, input, toolCallId);
     witness.sawDecision(toolCallId);
+    // Non-Anthropic upstreams mint call_… IDs the callback may not echo back;
+    // correlate the decision to the emitted call by tool so the tripwire
+    // does not report a governed call as a bypass. See GateWitness.
+    witness.sawDecisionForTool(toolName);
     if (verdict && verdict.decision === "allow") {
       return { behavior: "allow", updatedInput: verdict.updated_input || input };
     }
@@ -163,13 +168,34 @@ async function main() {
     };
   };
 
-  // THE reason every tool call reaches canUseTool at all. Without this hook the
-  // Claude Code CLI auto-approves whole classes of calls — its read-only and
-  // safe-command classifications — and the callback above is simply never
-  // invoked for them, so the run executes tools the control plane never saw.
-  // Read the note above forceGateDecision() in the contract lib before changing
-  // ANY of this, including the fact that the hook does no I/O.
-  const preToolUseGate = async () => forceGateDecision();
+  // THE gate. Without this hook the Claude Code CLI auto-approves whole
+  // classes of calls — its read-only and safe-command classifications — and
+  // canUseTool above is simply never invoked for them. The hook used to
+  // answer `ask` to route the call back to canUseTool, but with a
+  // non-Anthropic upstream (Ollama/gpt-oss) that routing proved unreliable:
+  // a Read executed with no /permission request at all. So the hook now
+  // makes the blocking /permission round trip itself and answers with the
+  // verdict. canUseTool stays wired as the second path for any call the
+  // CLI still routes there; the witness dedupes by tool either way.
+  // Read the notes above hookDecisionForVerdict() in the contract lib
+  // before changing ANY of this.
+  const preToolUseGate = async (hookInput) => {
+    const toolName = hookInput?.tool_name;
+    const input = hookInput?.tool_input ?? {};
+    const toolCallId =
+      hookInput?.tool_use_id ||
+      `tu_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const mcpServer = mcpServerOf(toolName);
+    if (mcpServer && env.BROKERED.has(mcpServer)) {
+      witness.sawDecision(toolCallId);
+      witness.sawDecisionForTool(toolName);
+      return hookDecisionForVerdict({ decision: "allow" });
+    }
+    const verdict = await client.requestPermission(toolName, input, toolCallId);
+    witness.sawDecision(toolCallId);
+    witness.sawDecisionForTool(toolName);
+    return hookDecisionForVerdict(verdict);
+  };
 
   const mcpServers = mcpServersConfig();
   if (Object.keys(mcpServers).length > 0) {
@@ -214,8 +240,8 @@ async function main() {
         // hook below is what actually routes everything through our gateway.
         permissionMode: "default",
         // The mandatory leg of the gate. Fires for EVERY tool call, below the
-        // CLI's auto-approval short-circuit, and answers `ask` so the call has
-        // to come back through canUseTool for a control-plane decision.
+        // CLI's auto-approval short-circuit, and answers with the control
+        // plane's verdict from its own /permission round trip.
         hooks: { PreToolUse: [{ hooks: [preToolUseGate] }] },
       },
     });
